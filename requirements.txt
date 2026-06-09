@@ -1,0 +1,7 @@
+opencv-python-headless>=4.8
+numpy>=1.24
+
+# Optional, only needed for `--use-vision` (imported lazily -- the tool runs
+# fully offline without it; see README.md). Install separately if you want
+# vision-assisted localization:
+#   pip install anthropic>=0.40

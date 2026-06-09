@@ -1,0 +1,7 @@
+-- clip_1.mp4: predicted=0.11 confidence=0.730 judge=wrong
+-- clip_2.mp4: predicted=51.91 confidence=0.747 judge=plausible
+-- frame_1.png: predicted=86.56 confidence=0.415 judge=plausible
+-- frame_2.png: predicted=68.56 confidence=0.453 judge=plausible
+-- frame_3.png: predicted=6.28 confidence=0.464 judge=wrong
+-- frame_4.png: predicted=67.05 confidence=0.595 judge=plausible
+-- frame_5.jpg: predicted=32.11 confidence=0.484 judge=wrong

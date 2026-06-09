@@ -1,0 +1,9 @@
+# Extracted from pipette_angle_dataset.tar.gz -- regenerate with:
+#   tar -xzf pipette_angle_dataset.tar.gz
+pipette_angle_dataset/
+
+.DS_Store
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
