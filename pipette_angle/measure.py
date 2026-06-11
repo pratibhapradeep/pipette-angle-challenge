@@ -1,19 +1,4 @@
-"""Precise angle measurement from a localized pipette region.
-
-This module is intentionally backend-agnostic: it doesn't care whether the
-region of interest came from the classical localizer or the vision-assisted
-one. Given a crop that (hopefully) contains the pipette shaft, it always uses
-deterministic, classical computer-vision steps to produce the final number:
-
-    crop -> edges (Canny) -> dominant axis (PCA on edge points) -> angle
-
-PCA gives us two things for the price of one: the dominant direction of the
-edge-point cloud (the shaft axis) *and* a natural fit-quality signal (how much
-more variance lies along that axis than across it). A clean, straight pipette
-silhouette produces a highly elongated point cloud -> high confidence. A noisy
-or empty crop produces a roughly isotropic cloud -> low confidence. That
-quality score is what `report.py` turns into the output `confidence` column.
-"""
+"""Angle measurement: Canny edges -> PCA over edge points -> angle from horizontal."""
 
 from __future__ import annotations
 
@@ -25,46 +10,29 @@ import numpy as np
 
 @dataclass
 class AxisFit:
-    """Result of fitting a dominant line to a region's edge pixels."""
-
-    angle_deg: float       # acute angle between the fitted axis and horizontal, in [0, 90]
-    fit_quality: float     # in [0, 1]; how strongly the edge points lie along one line
-    edge_density: float    # fraction of crop pixels that are edge pixels, in [0, 1]
+    angle_deg: float       # acute angle from horizontal, in [0, 90]
+    fit_quality: float     # how strongly edges line up along one axis, in [0, 1]
+    edge_density: float    # fraction of pixels that are edge pixels
     n_edge_points: int
 
 
-# Canny thresholds. The localizer hands us a tight-ish crop, so we can afford
-# a fairly sensitive lower threshold without drowning in background texture.
 _CANNY_LOW = 50
 _CANNY_HIGH = 150
 
-# Below this many edge points, a PCA fit is too noisy to trust; treat the
-# region as "nothing found" rather than report a misleadingly precise angle.
+# fewer than this and PCA is just fitting noise
 _MIN_EDGE_POINTS = 20
 
 
 def angle_between_line_and_horizontal(direction: np.ndarray) -> float:
-    """Acute angle (degrees, in [0, 90]) between a direction vector and the
-    horizontal (x) axis.
-
-    A line has no inherent "forward" direction (PCA's leading eigenvector is
-    only defined up to a sign), so we report the unsigned acute angle, which
-    matches the convention shown in assets/angle.png (the angle swept between
-    the pipette shaft and a horizontal reference line at the tube opening).
-    """
+    # PCA eigenvectors are sign-ambiguous, so we always take the acute angle
     dx, dy = float(direction[0]), float(direction[1])
     angle = np.degrees(np.arctan2(abs(dy), abs(dx)))
     return float(angle)
 
 
 def fit_axis_pca(points: np.ndarray) -> tuple[np.ndarray, float]:
-    """Fit a dominant axis to a 2D point cloud via PCA.
-
-    Returns (direction_unit_vector, fit_quality), where fit_quality is the
-    fraction of total variance explained by the dominant axis, rescaled from
-    its [0.5, 1.0] possible range to [0, 1]. (0.5 = perfectly isotropic blob,
-    1.0 = all variance along one line.)
-    """
+    # fit_quality remaps the dominant eigenvalue ratio from [0.5, 1.0] to [0, 1]
+    # (0.5 = perfectly round blob with no dominant direction, 1.0 = pure line)
     mean = points.mean(axis=0)
     centered = points - mean
     cov = np.cov(centered, rowvar=False)
@@ -75,17 +43,13 @@ def fit_axis_pca(points: np.ndarray) -> tuple[np.ndarray, float]:
     if total <= 1e-9:
         return direction, 0.0
 
-    dominant_ratio = float(eigvals[-1] / total)  # in [0.5, 1.0]
+    dominant_ratio = float(eigvals[-1] / total)
     fit_quality = float(np.clip((dominant_ratio - 0.5) / 0.5, 0.0, 1.0))
     return direction, fit_quality
 
 
 def measure_angle(crop_bgr: np.ndarray) -> AxisFit | None:
-    """Measure the pipette-vs-horizontal angle within a cropped region.
-
-    Returns None if the crop doesn't contain enough edge structure to support
-    a meaningful fit (e.g., a bad localization handed us blank background).
-    """
+    """Returns None if the crop doesn't have enough edges to fit anything meaningful."""
     if crop_bgr is None or crop_bgr.size == 0:
         return None
 
@@ -113,22 +77,9 @@ def measure_angle(crop_bgr: np.ndarray) -> AxisFit | None:
 
 
 def fit_quality_confidence(fit: AxisFit | None) -> float:
-    """Map a classical axis fit to a [0, 1] confidence score.
-
-    Combines two signals:
-      - fit_quality: how line-like the edge-point cloud is (the dominant
-        driver -- a clean diagonal silhouette scores near 1.0).
-      - edge_density: a sanity check that the crop contains a non-trivial
-        amount of structure at all (guards against confidently fitting a
-        line to a handful of stray pixels in an otherwise empty crop).
-
-    `report.py` further blends this with vision/classical agreement when
-    `--use-vision` is enabled; see its module docstring.
-    """
     if fit is None:
         return 0.0
 
-    # Edge density much above ~2-3% usually indicates a clean, well-cropped
-    # silhouette; saturate the density term there so it doesn't dominate.
+    # cap density at ~3% so a very edge-heavy crop doesn't swamp fit_quality
     density_term = float(np.clip(fit.edge_density / 0.03, 0.0, 1.0))
     return float(np.clip(0.85 * fit.fit_quality + 0.15 * density_term, 0.0, 1.0))

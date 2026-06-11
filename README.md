@@ -1,311 +1,157 @@
 # pipette-angle
 
-A command-line tool that estimates the angle between a pipette and a tube in
-lab images and video, and reports it as CSV. Built for the transfyr.ai
-pipette-angle challenge (original brief preserved at the bottom of this file).
-
-```
-pipette-angle frame_2.png                          # -> CSV on stdout
-pipette-angle clip_1.mp4 -o results.csv            # -> CSV file, one row per frame
-pipette-angle clip_1.mp4 --use-vision -o out.csv   # -> adds Claude-vision-assisted localization
-```
-
-## Setup
-
-```
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-pip install -e .          # installs the `pipette-angle` command (optional --
-                          # `python -m pipette_angle <input>` works too)
-```
-
-Everything above runs fully offline. `--use-vision` additionally needs:
-
-```
-pip install anthropic
-export ANTHROPIC_API_KEY=...
-```
-
-## Output
-
-| input  | columns                              |
-|--------|--------------------------------------|
-| image  | `filename, angle, confidence`        |
-| video  | `filename, frame, angle, confidence` |
-
-- **`angle`**: the acute angle, in degrees (0-90), between the pipette's
-  shaft axis and a horizontal reference line at the tube opening -- matching
-  the convention shown in `assets/angle.png` (two rays from a vertex at the
-  tube rim: one horizontal, one along the pipette). Empty when no
-  measurement could be produced for that frame.
-- **`confidence`**: in [0, 1], how much to trust that row's `angle`. This is
-  the "observability" signal -- see [Confidence](#confidence-the-observability-column)
-  below for exactly what it folds in.
-
-The tool reads file *contents* (via OpenCV) rather than trusting file
-extensions to decide image-vs-video, so it doesn't need to guess at the
-holdout set's naming conventions.
-
-## Approach
-
-### The angle is simpler than it looks
-
-Looking closely at `assets/angle.png`: the two rays forming the angle meet at
-a single vertex at **the tube's opening**, and one of them is simply
-**horizontal**. The tube's own axis is not one of the two rays -- the tube
-only matters for placing the vertex. That's good news geometrically: the
-entire problem reduces to finding *one* line (the pipette's shaft axis) and
-reporting its tilt from horizontal. There's no need to also fit the tube's
-axis, which would be a much harder sub-problem (tubes are small, often
-gloved-hand-occluded, and low-contrast against their racks).
-
-### Two halves of the problem, two different tools
-
-Splitting "where is the pipette" from "what's its precise angle" turned out
-to be the key design decision, because the two questions have almost opposite
-characters:
-
-- **Where is it** is an open-set *semantic* question. Lab benches are full of
-  long, straight, rectangular things -- tip-box lids, equipment housings,
-  tube-rack grids, table and shelf edges -- that all "look geometric" in
-  exactly the way a pipette does. Telling them apart requires recognizing
-  *what the object is*, not just *what shape it has*.
-- **What's its precise angle** is a *deterministic geometry* question, once
-  you know where to look. Given a clean, tightly-cropped silhouette, fitting
-  a line to it and reading off an angle is exactly the kind of thing
-  classical computer vision is good at, fast at, and -- critically --
-  debuggable and reproducible at.
-
-So the pipeline is **localize → measure**, where each stage uses the tool
-suited to its actual character:
-
-```
-frame -> [localize: classical heuristic, or --use-vision Claude-vision] -> bbox
-      -> [measure: Canny edges -> PCA line fit -> angle]                 -> (angle, fit quality)
-      -> [pipeline: blend with localization confidence / VLM agreement]  -> (angle, confidence)
-```
-
-`measure.py` is **always classical**, regardless of which localizer produced
-the box -- this is deliberate. Asking a vision-language model to read off a
-precise numeric angle from pixel coordinates plays to its weaknesses (it's
-not a measurement instrument); asking it to recognize *what's a pipette in
-this cluttered scene* plays to its strengths. Keeping the final number
-deterministic also means it's reproducible, debuggable, and free to compute.
-
-### Measurement: Canny -> PCA, not Hough
-
-Within a localized crop, `measure.py` runs Canny edge detection and then
-fits the dominant axis of the resulting edge-point cloud via **PCA**, rather
-than `HoughLines` peak-picking. Two reasons:
-
-1. PCA is more numerically stable for a single elongated object -- there's no
-   bin-width/peak-picking sensitivity to tune, and it degrades gracefully
-   (a noisy crop just produces a less anisotropic point cloud).
-2. It hands us a **fit-quality score for free**: the fraction of variance
-   explained by the dominant axis. A clean, straight cylinder silhouette
-   produces a highly elongated point cloud (quality near 1.0); noise or an
-   empty crop produces a roughly isotropic one (quality near 0). That score
-   becomes the backbone of `confidence`.
-
-The angle is reported as the unsigned acute angle between that axis and
-horizontal, in [0, 90] -- a line has no inherent direction (PCA's leading
-eigenvector is only defined up to sign), and the diagram's convention is the
-acute angle anyway.
-
-### Localization: what was tried, and why it's hard
-
-`localize.py`'s module docstring documents this in more detail, but briefly
--- two classical heuristics were implemented and evaluated against the
-provided stills before concluding that classical localization alone is
-fundamentally limited here:
-
-1. **Brightness/texture segmentation** ("pipettes are smooth light-colored
-   cylinders"): Otsu-thresholded the frame for bright, low-texture blobs and
-   picked the most elongated one. Failure mode: white tip-box lids, equipment
-   housings, and tabletops are *also* bright, low-texture, and often larger
-   and more prominent than the pipette -- the heuristic reliably locked onto
-   those instead.
-
-2. **Parallel-edge-pair detection** ("a cylinder's silhouette is two long,
-   straight, parallel edges a constant small distance apart"): detected long
-   Hough line segments and searched for the best-matching close, overlapping,
-   parallel pair, with a bonus for off-axis orientation (the working theory:
-   a hand-held pipette is actively angled, while static furniture tends to be
-   axis-aligned in frame). This is geometrically more *specific* than blob
-   detection, and is what ships as the default. It still isn't reliable on
-   this dataset -- it just as happily latches onto box edges, equipment
-   panel seams, or glove folds that happen to form a tight parallel pair.
-
-Both failures have the same root cause: **the missing ingredient is
-recognizing what the object *is*, not refining what shape signature to look
-for.** No amount of additional shape heuristics closes that gap -- it's an
-open-set object recognition problem, which is precisely the class of problem
-vision-language models are good at and hand-tuned geometric heuristics
-structurally are not.
-
-(I'd be doing the same kind of "what does the tool actually need" analysis at
-Transfyr -- recognizing when a problem has shifted from "tune the heuristic
-harder" to "this needs a different kind of model" feels like exactly the
-instinct an AI-observability-for-science product depends on.)
-
-The shipped classical heuristic (#2) remains the **default**, because the
-tool has to run with zero setup on a holdout set, and "occasionally wrong"
-beats "doesn't run." But its limitations are real, which is exactly the
-motivation for:
-
-### `--use-vision`: closing the localization gap with Claude
-
-When enabled, `vision_client.py` sends the frame to Claude (vision) with a
-narrow, structured request: *"return a tight pixel bounding box around the
-pipette -- not a stand, rack, box, or equipment -- as JSON, or `{"found":
-false}`."* Nothing more. That bounding box is then handed to the exact same
-classical `measure_angle` pipeline as the classical localizer's box would be
--- so the only thing vision changes is *where we look*; the number itself is
-still produced deterministically.
-
-This plays to each tool's strength: a VLM for open-set "what and where"
-recognition (where it has a real, demonstrable edge over hand-tuned
-heuristics on this dataset -- see above), classical CV for precise, fast,
-reproducible "how much" measurement (where a VLM would be the weaker choice).
-
-It's opt-in rather than the default for entirely operational reasons: it
-needs the `anthropic` package, network access, and an API key -- none of
-which can be assumed for a tool being run cold on a holdout set in a 20-minute
-window. `cli.py` detects a missing package or key and falls back to
-classical-only with a clear warning rather than failing the run.
-
-### Video: sampling vision sparingly
-
-A 2-second/30fps clip is roughly 60 frames. Calling a vision API on every one
-would be slow, costly, and a real rate-limit risk -- and mostly redundant,
-since a hand-held pipette doesn't teleport between adjacent frames.
-`video.py` uses the standard **detect-periodically, track-cheaply-in-between**
-pattern: every 15 frames (≈ twice a second at 30fps) it runs the full hybrid
-pipeline to (re-)anchor a verified region; in between, it tracks that region
-classically via `localize.locate_near` (a classical search constrained to a
-neighborhood of the last known position -- which is also *more* reliable than
-a cold full-frame search, since there's far less competing clutter in a small
-window). Tracked frames' confidence is discounted by how many frames have
-elapsed since the last verified anchor, an explicit "this is extrapolated,
-trust it a little less" signal. Net effect: a 60-frame clip costs roughly 4
-vision calls, not 60.
-
-### Confidence: the "observability" column
-
-`confidence` (always present, in [0, 1]) is meant to do real work for a
-reviewer deciding which rows to trust -- not just be a vague quality dial.
-What it folds in depends on the mode:
-
-- **Classical-only (default)**: a blend of the line fit's quality (PCA
-  variance ratio -- "how cleanly do these edges form one straight line") and
-  the localizer's own "how rod-shaped is this region" score. Worth being
-  honest about its ceiling: this answers *"how clean is the geometry we
-  measured"*, not *"did we find the right object"* -- a purely classical
-  pipeline has no independent way to check the latter. A perfectly clean line
-  fit to the edge of a tip-box lid still produces a high fit-quality score.
-
-- **`--use-vision`**: this is where confidence becomes a genuinely stronger
-  signal. We run the classical pipeline as a second, *independent* opinion
-  alongside the vision-assisted one and compare their angles. Two
-  independently-derived measurements agreeing is much stronger evidence of
-  correctness than either one's internal fit quality -- it's the closest
-  thing to a correctness check available without ground-truth labels. A large
-  disagreement pulls confidence down (via an exponential agreement term,
-  e-folding scale ≈ 12°) *even when both fits individually look clean*,
-  surfacing exactly the frames a human reviewer should look at twice. That's
-  the "fold delta into confidence" design: rather than exposing the raw
-  vision/classical delta as its own column (which would vary in meaning
-  depending on whether vision ran that frame), it's baked directly into the
-  one number that's always present and always means the same thing.
-
-Concretely, in `pipeline.py`: `measure_frame` returns the vision-assisted
-angle when available, with confidence = `(line-fit quality) × (localizer
-score) × exp(-|Δ| / 12°)`; it caps confidence at 0.6 ("uncorroborated")
-whenever it has to fall back to a single, unverified measurement (vision
-found nothing, or there's no classical cross-check that frame).
-
-## Honest limitations / what I'd improve with more time
-
-- **The classical localizer is the weakest link**, by a wide margin -- see
-  above. With more time I'd look at a small, fast, locally-run object
-  detector (e.g., a YOLO model fine-tuned on a few hundred labeled pipette
-  frames) as a third option: no per-call API cost or latency, but with the
-  semantic recognition that hand-tuned shape heuristics lack. That's the
-  natural "production" answer to the localization gap; the VLM path is the
-  right choice for *this* assessment (zero training data, "how do you use AI"
-  is an explicit prompt) but wouldn't be how I'd ship this at scale.
-- **Tracking is purely classical and purely positional** -- it re-runs the
-  shape heuristic in a constrained window rather than using true visual
-  tracking (e.g., optical flow / correlation filters). That's a reasonable
-  first cut, but a fast-moving pipette between sample points could drift the
-  anchor.
-- **No temporal smoothing of the reported angle** -- each frame's angle is
-  reported independently (correctly, per spec -- "a separate row for each
-  frame"), but a light smoothing pass purely for *diagnostics* (e.g., flag
-  frames whose angle jumps implausibly from their neighbors) would be a
-  natural, low-risk "observability" addition.
-- **No automated tests** -- given the time box, validation was done by
-  running the tool against the provided stills/clips and visually inspecting
-  intermediate crops (`localize.classical_locate` outputs) rather than
-  writing a unit-test suite. I'd add fixture-based tests around `measure.py`
-  (synthetic line images at known angles -- cheap, deterministic, and would
-  catch regressions in the core geometry) before extending this further.
-
-## How AI was used in building this
-
-- **Design partner for architecture decisions**: talked through
-  classical-vs-vision-vs-hybrid tradeoffs, the localize/measure split, and
-  the confidence design before writing code -- including being argued out of
-  an initial "pure classical" framing once the actual stakes (an
-  AI-observability-for-science product evaluating this) were factored in.
-- **The product feature itself**: `--use-vision` is a real, working
-  integration with Claude's vision API for open-set object localization --
-  not a token gesture. `vision_client.py` documents exactly what it is and
-  isn't asked to do, and why.
-- **Validation loop**: classical localizer candidates were tested against the
-  real sample frames, with intermediate crops visually inspected to diagnose
-  *why* a heuristic was failing (mis-locking onto box edges, equipment,
-  glove folds) rather than just observing that it was. That diagnostic loop
-  is what turned "pure classical CV should be fine" into "this is a genuine
-  open-set recognition problem" -- the finding that motivates the whole
-  hybrid design, backed by evidence rather than assertion.
+A command-line tool that estimates the angle a pipette makes when someone is pipetting into a tube in a lab. Give it an image or video, it gives back a CSV with the angle.
 
 ---
 
-# Original challenge brief
+## Setup
 
-# Welcome to the transfyr.ai pipette angle challenge!
-
-Your goal is to predict the relative angle between a pipette and a tube from the provided individual frames and videos. Below is a reference of the angle we are looking to predict.
-
-![picture](https://upload.wikimedia.org/wikipedia/commons/thumb/3/32/Pipette_tip_over_tube.jpg/128px-Pipette_tip_over_tube.jpg)
-
-![angle](./assets/angle.png)
-
-## Input:
-
-This repo provides 5 still images and 2 short video clips from Transfyr's Observatory. The videos are each 2 seconds long at 30 fps with a resolution of 1920x1080. Your challenge is to write a software tool that estimates the angle between the pipette and the tube in each example. We (Transfyr) should be able to run your tool via the command line (and we will also assess it on a holdout set we haven't shared).
-
-## Output:
-
-Your tool should take a single-frame image as input, and provide output in CSV format:
-```
-Filename, angle
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+pip install -e .
 ```
 
-For the videos, your software should output a CSV with a separate row for each frame showing the angle in that frame with the following data:
+For the AI-assisted mode:
+
+```bash
+pip install anthropic
+export ANTHROPIC_API_KEY=your_key_here
 ```
-Filename, frame, angle
+
+---
+
+## How to run it
+
+By default, results print to the terminal. Use `-o` to save to a CSV file instead.
+
+```bash
+# prints to terminal
+python -m pipette_angle frame_1.png
+
+# saves to a CSV file
+python -m pipette_angle frame_1.png -o results.csv
+python -m pipette_angle clip_1.mp4 -o results.csv
+
+# with AI-assisted localization (more accurate, requires API key)
+python -m pipette_angle frame_1.png --use-vision -o results.csv
+python -m pipette_angle clip_1.mp4 --use-vision -o results.csv
 ```
 
-Please include all appropriate dependencies to run your code, a README.md that describes your approach, how you use AI in the assessment, and implement other coding best-practices as you see fit.
+---
 
-## Getting Started
+## Output
 
-Please clone this repo, and then create a new private repo within your GitHub user. Replace the remote of your local repo with the newly created private repo's remote. Share that private repo with a few members of our technical team (GitHub usernames: @kathryn-transfyrai and @ari-transfyr).
+**Still images** — one row with the angle for that image:
 
-Additionally, please record a short video 5-10min that walks through your solution and explains your thought process. Loom or similar services are a great way to record this video! If you have any questions, please don't hesitate to reach out to the Transfyr technical team.
+```
+filename, angle, confidence
+frame_1.png, 86.56, 0.67
+```
 
-If we move forward with your candidacy, we will schedule a follow-up call during which we will ask you to run a holdout dataset through your approach. You can expect to receive the holdout dataset at least 10min before our follow-up call and our expectation is that the evaluation should be able to be run within 20 minutes.
+**Videos** — one row per frame, so you get the full angle over time:
 
-P.S. If you're stumbling upon this repo and you haven't had a screening call, shoot us an email at recruiting [at] transfyr.ai with your solution! You are awesome and we want to get to know you!
+```
+filename, frame, angle, confidence
+clip_1.mp4, 0, 72.3, 0.45
+clip_1.mp4, 1, 71.8, 0.48
+clip_1.mp4, 2, 71.2, 0.51
+```
+
+---
+
+**Angle** - Based on the reference diagram, the angle is between the pipette shaft and a flat horizontal line at the point it enters the tube. That simplifies the whole problem to finding one line (the pipette shaft).
+
+## How it works
+
+The problem splits into two parts that need different tools. The code keeps them completely separate — if something goes wrong it's easy to tell which step failed.
+
+**Part 1 — Find the pipette (`localize.py`, `vision_client.py`)**
+
+A lab bench is full of things that look like a pipette to a computer — tip box lids, rack edges, cables, shelf edges. They're all long, thin, straight objects. There are two approaches to finding the pipette:
+
+1. The classical approach:
+
+Without AI (`localize.py`): the classical approach uses Hough line detection to find all the long straight edges in the frame, then searches for a pair of lines that are parallel, close together, and overlapping along their length — because a cylinder's silhouette has exactly that shape. It also gives a small bonus to pairs that aren't perfectly horizontal or vertical, since lab furniture tends to be axis-aligned while a hand-held pipette usually isn't. This works okay but can still be fooled by box edges or equipment panels that happen to form a similar pair.
+
+2. Using a vision model:
+
+With AI (`vision_client.py`): the frame gets sent to Claude with a prompt that says "find the pipette and give a bounding box around it." Claude returns a JSON object with pixel coordinates. Classical shape matching can't tell a pipette from a box edge; Claude can, because it actually recognizes what a pipette is.
+
+**Part 2 — Measure the angle (`measure.py`)**
+
+Once there's a bounding box, the angle measurement is the same regardless of how the box was found. The cropped region gets run through:
+
+1. Canny edge detection — finds the sharp brightness boundaries in the image and outputs a black-and-white outline of whatever's in the box.
+2. PCA (principal component analysis) — takes all those edge pixels and finds the single direction most of them are lined up along. That direction is the pipette's shaft axis. The angle it makes with horizontal is the reported angle.
+
+PCA is used here instead of Hough lines because it's more stable for a single elongated object — it finds the dominant direction across all the edge points at once rather than needing to pick a peak from a histogram, so it doesn't require tuning and degrades more gracefully when the crop is imperfect. It also gives the confidence signal for free: how elongated the point cloud is. A clean rod silhouette gives a very elongated cloud (high confidence); noise or the wrong object gives a roughly round cloud (low confidence).
+
+**For videos (`video.py`)**
+
+Still images just run Parts 1 and 2 once. Videos loop through every frame, but calling the AI on every frame would be slow and expensive — a 2-second clip at 30fps is 60 frames. Instead, the full pipeline (including AI if enabled) runs every 15 frames to anchor a verified region. In between, the tool tracks the pipette cheaply using `localize.py` constrained to a small window around the last known position. Frames that are tracked rather than freshly verified get a small confidence penalty that grows the longer it coasts, as an honest signal that the measurement is extrapolated.
+
+**Confidence (`pipeline.py`)**
+
+In default mode (no `--use-vision`), the confidence score is based on the classical approach:
+
+1. How clean is the line fit? (85% of the score)
+After edge detection runs on the cropped region, PCA finds the main direction of all the edge pixels. If most edge pixels line up along one direction — like a clean rod — the score is near 1. If they're scattered randomly — like background noise — the score is near 0.
+2. How many edges were found? (15% of the score)
+A sanity check. If the crop had barely any edges at all, even a "clean" fit shouldn't be trusted. This term maxes out at about 3% edge coverage — anything above that gets full marks.
+
+The  problem with this: It identifies how clean the geometry was — not whether it found the right object. A tip-box lid has very clean edges and will score high confidence even though it's the wrong thing.
+
+In `--use-vision` mode (AI-assisted localization), confidence score is based on both the classical approach and AI approach:
+
+`pipeline.py` runs both the vision-localized (`vision_client.py`) and the classical path (`localize.py`) on every frame and compares their angles. If they agree, confidence goes up. If they disagree significantly, confidence drops — even if both individually looked clean. That disagreement is the strongest signal available that something went wrong, since two completely independent methods landing on the same number is hard to fake by accident.
+
+---
+
+
+## The approach and what was tried
+
+**First attempt — look for bright smooth blobs.** Pipettes are light-colored and smooth. Find the most elongated bright blob. Failed immediately — tip box lids and equipment are also bright and smooth and bigger than the pipette.
+
+**Second attempt — look for two parallel lines close together.** A cylinder's silhouette has two parallel edges. This is more specific. But box edges, rack edges, and glove folds also form parallel lines. The tool kept finding the wrong thing.
+
+**The core problem.** Both approaches failed for the same reason — shape alone can't identify a pipette in a cluttered lab scene That's an object recognition problem, not a shape matching problem.
+
+**The solution — use Claude vision to find it.** Claude can look at a messy lab scene and say "that's the pipette." So in `--use-vision` mode, Claude finds the pipette and returns a bounding box, then classical math measures the angle inside that box. Each tool does what it's better at. The AI part is opt-in with --use-vision. Without it, the tool falls back to the classical shape-matching localizer so it can run completely offline with no API key.
+
+**An experiment that didn't work.** I tried asking Claude for two specific points on the pipette shaft and computing the angle directly from those coordinates. It seemed smarter — skip the bounding box entirely. In practice, the point placement varied too much: the same image sent three times gave 50°, 52°, 40°. Small placement errors got amplified by the math into big angle errors. I went back to the bounding box approach.
+
+---
+
+## How accurate is it?
+
+There are no ground-truth labels to compare against, so I used Claude as an independent judge — run the tool, then ask Claude "does this angle look right for what you see in this image?" (`evaluate.py`). Results across all 7 sample files:
+
+| File        | Without AI | Angle | With AI | Angle |
+| clip_1.mp4  | wrong      | 0.1°  | wrong   | 0.9°  |
+| clip_2.mp4  | plausible  | 51.9° | wrong   | 29.3° |
+| frame_1.png | plausible  | 86.6° | plausible | 89.6° |
+| frame_2.png | plausible  | 68.6° | correct  | 87.8° |
+| frame_3.png | wrong      | 6.3°  | wrong    | 6.3°  |
+| frame_4.png | plausible  | 67.1° | plausible | 81.9° |
+| frame_5.jpg | wrong      | 32.1° | plausible | 87.9° |
+
+The evaluator Claude and the localizer Claude are doing different things. The evaluator never sees the bounding box or the crop — just the final angle and the original image. It's asking a judgment question, not a measurement question. It catches obviously wrong answers but might miss subtle errors.
+
+---
+
+## What I'd do with more time
+
+The real fix for localization is a dedicated pipette detector — an AI model trained specifically on thousands of labeled lab images showing pipettes in different labs, lighting conditions, and camera angles. There's a pre-trained pipette detection model on Roboflow that would be worth exploring. The current tool is limited by having only 7 source files to work with, which isn't enough to train anything that generalizes.
+
+---
+
+## How AI was used & Time Spent
+
+- Planned the architecture before writing any code — deciding when to use AI vs classical math
+- Built the `--use-vision` feature using Claude's API
+- Used Claude as a judge to evaluate results since there are no ground-truth labels
+- Tried a different AI-based approach (asking for two shaft points instead of a bounding box), measured that it made things worse, and reverted
+- Claude Code helped write and iterate on the implementation throughout
+- Time spent: 2 days

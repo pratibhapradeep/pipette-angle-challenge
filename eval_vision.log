@@ -1,7 +1,0 @@
--- clip_1.mp4: predicted=0.88 confidence=0.679 judge=wrong
--- clip_2.mp4: predicted=29.32 confidence=0.770 judge=wrong
--- frame_1.png: predicted=89.64 confidence=0.653 judge=plausible
--- frame_2.png: predicted=87.78 confidence=0.171 judge=correct
--- frame_3.png: predicted=6.28 confidence=0.464 judge=wrong
--- frame_4.png: predicted=81.90 confidence=0.207 judge=plausible
--- frame_5.jpg: predicted=87.85 confidence=0.008 judge=plausible

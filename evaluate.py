@@ -1,61 +1,21 @@
 #!/usr/bin/env python3
-"""evaluate.py -- LLM-as-judge sanity check for pipette-angle predictions.
+"""LLM-as-judge evaluation harness for pipette-angle predictions.
 
-A standalone QA harness, separate from the `pipette_angle` package: it
-imports that package as a library to reuse the actual detector (so it's
-checking the real tool, not a reimplementation of it), but is not part of
-the CLI and doesn't modify or depend on any of its internals. It has its own
-purpose -- "does this prediction look right to an independent observer?" --
-and its own (heavier, judge-only) hard dependency on the Claude API, which is
-exactly why it's kept out of the main tool: the main tool has to run with
-zero setup on a holdout set; this harness's entire reason for existing *is*
-calling an LLM.
+Runs the real detector on every file in a folder, then asks Claude (vision)
+to independently rate each predicted angle as correct / plausible / wrong.
+Useful because there are no ground-truth labels — this is the closest thing
+to an external check available without hand-labeling everything.
 
-Why an LLM judge at all
------------------------
-We have no ground-truth angle labels for this dataset. A classic way to get
-*some* external signal under that constraint is "LLM-as-judge": ask a
-strong vision model, independently, "does this number look right for what
-you see in this image?" It won't produce a precise number any better than
-our own pipeline (see vision_client.py's docstring on why we don't ask a VLM
-for precise angles) -- but "does ~87 degrees look like a steep, near-vertical
-pipette in this photo, or like something's clearly off?" is a coarse
-plausibility check well within a VLM's strengths, and a genuinely useful
-second opinion to triage which predictions deserve a closer human look.
+For video files: we can't ask the judge to verify "the" angle for a whole clip
+(the angle legitimately changes frame to frame), so we pick the single
+highest-confidence frame and verify that one.
 
-What it does
-------------
-For each image/video file directly inside a folder:
-  1. Runs the real `pipette_angle` detector to get (angle, confidence).
-     - For a video, there is no single "ground truth" angle for the whole
-       clip (the person is actively moving the pipette -- the angle
-       legitimately changes frame to frame). Asking the judge to verify an
-       arbitrary frame's number would mostly test that frame's luck. Instead
-       we report -- and have the judge verify -- the *highest-confidence*
-       frame: i.e., "is our single most-trusted measurement from this clip
-       actually any good?", which is the most meaningful one-row summary of
-       a video this harness can produce.
-  2. Sends {that frame's image, the predicted angle} to Claude (vision) and
-     asks for an independent correct / plausible / wrong verdict plus a
-     brief explanation.
-  3. Writes filename, predicted_angle, confidence, llm_verdict, llm_reasoning.
-
-Usage
------
+Usage:
     python evaluate.py path/to/folder/
-    python evaluate.py path/to/folder/ -o eval_results.csv
-    python evaluate.py path/to/folder/ --use-vision -o eval_results.csv
+    python evaluate.py path/to/folder/ --use-vision -o results.csv
 
-`--use-vision` controls the *detector* (mirrors the main CLI flag, so you can
-generate one report for the classical-only pipeline and another for the
-vision-assisted one, and compare how the judge rates each -- useful raw
-material for exactly the kind of comparison the README discusses). The judge
-itself always uses the Claude vision API regardless of this flag; that's the
-whole point of the script.
-
-Requires (beyond the base requirements.txt):
-    pip install anthropic
-    export ANTHROPIC_API_KEY=...
+--use-vision controls the detector being evaluated, not the judge.
+The judge always uses Claude regardless.
 """
 
 from __future__ import annotations
@@ -78,9 +38,8 @@ from pipette_angle.vision_client import ClaudeVisionLocalizer
 _JUDGE_MODEL = "claude-sonnet-4-6"
 _MAX_TOKENS = 512
 
-# Kept deliberately consistent with vision_client.py's encoding choices, but
-# duplicated rather than imported -- this script is meant to stand on its
-# own even if that module's internals change.
+# mirrors vision_client.py's choices; duplicated intentionally so this script
+# stays independent of that module's internals
 _MAX_EDGE_PX = 1024
 _JPEG_QUALITY = 85
 
@@ -107,14 +66,10 @@ tool seems to be describing doesn't match this frame at all).
 """
 
 _JSON_PATTERN = re.compile(r"\{.*\}", re.DOTALL)
-
 _VERDICTS = {"correct", "plausible", "wrong"}
 
 
-# --------------------------------------------------------------------------
-# Input discovery / probing (deliberately small, local re-implementations --
-# see module docstring on why this script avoids reaching into cli.py).
-# --------------------------------------------------------------------------
+# --- input discovery ---
 
 def _discover_inputs(folder: Path) -> list[Path]:
     return sorted(
@@ -137,13 +92,7 @@ def _probe(path: Path):
 
 
 def _grab_frame(path: Path, frame_idx: int) -> np.ndarray | None:
-    """Re-open a video and pull out a single frame by index.
-
-    Used to retrieve the *image* for the representative frame chosen after a
-    full pass over the clip's measurements (see _pick_representative) --
-    cheaper and far less memory-hungry than holding every decoded frame from
-    a 60-frame/1080p clip in memory just in case it turns out to be the best.
-    """
+    # re-open to seek to a specific frame — cheaper than keeping 60 frames in memory
     cap = cv2.VideoCapture(str(path))
     try:
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
@@ -156,24 +105,14 @@ def _grab_frame(path: Path, frame_idx: int) -> np.ndarray | None:
 def _pick_representative(
     measurements: list[tuple[int, "pipeline.Measurement"]],
 ) -> tuple[int, "pipeline.Measurement"] | None:
-    """Choose the single frame that best represents a video for this report.
-
-    We pick the highest-confidence frame with a non-empty angle. Rationale
-    is in the module docstring: a clip's angle legitimately varies over time,
-    so there's no canonical "the" angle to report or verify for the whole
-    file -- but "is our single most-trusted measurement actually trustworthy"
-    is a well-defined, meaningful question, and exactly what an LLM judge can
-    sanity-check against the corresponding frame image.
-    """
+    # highest-confidence frame with a non-empty angle
     valid = [(idx, m) for idx, m in measurements if m.angle is not None]
     if not valid:
         return None
     return max(valid, key=lambda pair: pair[1].confidence)
 
 
-# --------------------------------------------------------------------------
-# LLM-as-judge
-# --------------------------------------------------------------------------
+# --- judge ---
 
 def _resize_for_upload(frame_bgr: np.ndarray) -> np.ndarray:
     h, w = frame_bgr.shape[:2]
@@ -209,11 +148,7 @@ def _parse_verdict(text: str) -> tuple[str, str]:
 
 
 def judge_angle(client, frame_bgr: np.ndarray, predicted_angle: float) -> tuple[str, str]:
-    """Ask Claude to independently rate whether `predicted_angle` looks right
-    for `frame_bgr`. Returns (verdict, reasoning); any failure (network,
-    rate limit, malformed response, ...) degrades to ("error", <message>) so
-    one bad call doesn't take down a whole evaluation run.
-    """
+    """Ask Claude whether predicted_angle looks right. Degrades to ("error", msg) on failure."""
     try:
         image_b64 = _encode_jpeg_b64(_resize_for_upload(frame_bgr))
         response = client.messages.create(
@@ -238,25 +173,18 @@ def judge_angle(client, frame_bgr: np.ndarray, predicted_angle: float) -> tuple[
         return "error", f"judge call failed: {exc}"
 
 
-# --------------------------------------------------------------------------
-# Orchestration
-# --------------------------------------------------------------------------
+# --- orchestration ---
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evaluate.py",
-        description=(
-            "Run the pipette-angle detector over a folder of images/videos "
-            "and have Claude (vision) independently judge each prediction's "
-            "plausibility -- an LLM-as-judge sanity check in the absence of "
-            "ground-truth angle labels."
-        ),
+        description="Run the pipette-angle detector and have Claude judge each result.",
     )
     parser.add_argument("folder", type=Path, help="folder containing images and/or videos")
     parser.add_argument("-o", "--output", type=Path, default=None, help="CSV output path (default: stdout)")
     parser.add_argument(
         "--use-vision", action="store_true",
-        help="enable vision-assisted localization in the detector being evaluated (mirrors the main CLI flag)",
+        help="enable vision-assisted localization in the detector (mirrors the main CLI flag)",
     )
     return parser
 
@@ -265,14 +193,11 @@ def _require_anthropic_client():
     try:
         import anthropic
     except ImportError:
-        sys.exit(
-            "evaluate.py requires the `anthropic` package, since LLM-as-judge "
-            "*is* its purpose (pip install anthropic)."
-        )
+        sys.exit("evaluate.py requires the `anthropic` package (pip install anthropic).")
 
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
-        sys.exit("evaluate.py requires ANTHROPIC_API_KEY to be set (the judge runs on Claude).")
+        sys.exit("evaluate.py requires ANTHROPIC_API_KEY to be set.")
 
     return anthropic.Anthropic(api_key=api_key)
 

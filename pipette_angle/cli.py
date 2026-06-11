@@ -1,20 +1,4 @@
-"""Command-line entry point for the pipette-angle tool.
-
-    pipette-angle path/to/frame.png
-    pipette-angle path/to/clip.mp4 -o results.csv
-    pipette-angle path/to/clip.mp4 --use-vision -o results.csv
-
-Per the spec, this takes exactly one input file (image or video) and writes
-CSV with one of two schemas:
-
-    images:  filename, angle, confidence
-    videos:  filename, frame, angle, confidence
-
-`confidence` (in [0, 1]) is always present -- it's the "observability" signal
-described in pipeline.py: how much to trust that row's angle. See that
-module's docstring and README.md for exactly what it folds in (including how
-vision/classical agreement shapes it when --use-vision is on).
-"""
+"""CLI entry point. Reads one image or video file, runs the pipeline, writes CSV."""
 
 from __future__ import annotations
 
@@ -29,13 +13,7 @@ from . import pipeline, video
 
 
 def _load_input(path: Path):
-    """Probe whether `path` is a readable still image or a video.
-
-    Decoding as an image first and falling back to a video container --
-    rather than branching on file extension -- means the tool doesn't need
-    to guess at the holdout set's naming conventions; it just asks OpenCV
-    what the bytes actually are.
-    """
+    # Try image first, then video — avoids relying on file extensions.
     img = cv2.imread(str(path))
     if img is not None:
         return "image", img
@@ -66,7 +44,7 @@ def _make_vision_client(use_vision: bool):
 
     try:
         return ClaudeVisionLocalizer()
-    except Exception as exc:  # e.g., missing ANTHROPIC_API_KEY
+    except Exception as exc:  # missing key, bad key, etc.
         print(
             f"warning: --use-vision could not be enabled ({exc}); "
             "continuing in classical-only mode.",
@@ -92,11 +70,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--use-vision", action="store_true",
         help=(
-            "enable Claude-vision-assisted localization as a second opinion "
-            "alongside the classical pipeline (requires the `anthropic` "
-            "package and an ANTHROPIC_API_KEY environment variable). Off by "
-            "default, so the tool runs offline with zero external "
-            "dependencies; see README.md for the tradeoffs this involves."
+            "enable Claude-vision-assisted localization alongside the classical "
+            "pipeline (requires the `anthropic` package and ANTHROPIC_API_KEY). "
+            "Off by default so the tool runs offline with zero external dependencies."
         ),
     )
     return parser

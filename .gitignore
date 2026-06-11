@@ -2,6 +2,10 @@
 #   tar -xzf pipette_angle_dataset.tar.gz
 pipette_angle_dataset/
 
+# evaluation outputs — regenerate by running evaluate.py
+eval_*.csv
+eval_*.log
+
 .DS_Store
 __pycache__/
 *.pyc

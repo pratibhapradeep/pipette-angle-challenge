@@ -1,38 +1,4 @@
-"""Locate the pipette within a frame, producing a crop region for `measure.py`.
-
-This is the "where is it" half of the pipeline, and the harder half to make
-robust: lab benches are full of straight edges (tube-rack grids, equipment
-housings, table edges, paper, shelving) that are not the pipette. Run line
-detection over a whole raw frame and you'll mostly measure the angle of a
-shelf or a rack.
-
-An earlier version of this localizer segmented "bright, low-texture blobs"
-on the theory that pipettes are light-colored cylinders. In practice that
-signature is too weak: white equipment housings, tube-rack tops, and
-tabletops are *also* bright low-texture blobs, often larger and more
-prominent than the pipette, so the heuristic kept latching onto background.
-
-This version keys off something more specific to the object's *shape* rather
-than its *appearance*: a pipette is a rigid cylinder, and a cylinder's
-silhouette is bounded by two long, straight, mutually parallel edges held a
-small, constant distance apart (the barrel's diameter). Very few other things
-in a lab scene produce that exact signature at a long length scale -- rack
-grids produce many *short* parallel edges in a regular array, table/shelf
-edges are typically single long edges (not a close parallel pair), and
-equipment housings produce rectangles (parallel pairs at right angles to each
-other, not an isolated pair). So: detect long line segments (Hough), group
-them by orientation, and look for the best-matching close, overlapping,
-parallel pair. Its bounding region is the localization; the pair's own
-average orientation also gives us a first-pass angle for free, which
-`measure.py` then independently re-derives (a nice built-in cross-check).
-
-This remains a heuristic, not a learned detector -- it can still be fooled by
-e.g. a marker pen or a rack edge that happens to produce a long, tight,
-parallel pair. That residual brittleness is precisely the gap
-`vision_client.py` is designed to close when `--use-vision` is enabled (see
-that module's docstring). Both backends return the same shape (a pixel
-bounding box) so `video.py`/`cli.py` don't need to know which produced it.
-"""
+"""Pipette localization — finds a bounding box around the pipette in a frame."""
 
 from __future__ import annotations
 
@@ -42,38 +8,31 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-# A bounding box in pixel coordinates: (x, y, width, height).
+# (x, y, width, height) in pixels
 BBox = tuple[int, int, int, int]
 
 
 @dataclass
 class Localization:
     bbox: BBox
-    score: float          # heuristic "how pipette-like" score, in [0, 1]; for diagnostics/logging
-    angle_hint: float | None  # orientation (degrees from horizontal, in [0, 90]) implied by the
-                              # matched edge pair, if any -- a free cross-check for measure.py's fit
+    score: float          # how "pipette-like" the region looks, in [0, 1]
+    angle_hint: float | None  # rough tilt angle implied by the matched edge pair
 
 
-# Long-segment detection. Thresholds are expressed relative to the image's
-# diagonal so the same heuristic behaves consistently across the dataset's
-# 1280x720 stills and 1920x1080 video frames (and whatever resolution the
-# holdout set uses).
-_MIN_SEGMENT_FRAC = 0.06     # a candidate "rod" edge must span at least this fraction of the diagonal
-_MAX_GAP_FRAC = 0.01         # Hough: bridge small gaps within a single edge
+# All thresholds are relative to the frame diagonal so the same values work
+# at both 720p and 1080p without retuning.
+_MIN_SEGMENT_FRAC = 0.06     # candidate edge must span at least this fraction of the diagonal
+_MAX_GAP_FRAC = 0.01         # Hough: bridge gaps this small within a single edge
 
-# Parallel-pair acceptance window, also diagonal-relative.
-_ANGLE_TOL_DEG = 6.0         # how close two segments' orientations must be to call them "parallel"
-_MIN_SEPARATION_FRAC = 0.0015   # smallest plausible barrel width (rules out a single double-detected edge)
-_MAX_SEPARATION_FRAC = 0.035    # largest plausible barrel width (rules out unrelated, distant edges)
-_MIN_OVERLAP = 0.45          # the two edges must overlap along their shared direction by at least this fraction
+_ANGLE_TOL_DEG = 6.0         # how close two segments' angles must be to count as "parallel"
+_MIN_SEPARATION_FRAC = 0.0015   # minimum plausible barrel width (filters double-detected edges)
+_MAX_SEPARATION_FRAC = 0.035    # maximum plausible barrel width (filters unrelated distant edges)
+_MIN_OVERLAP = 0.45          # the two edges must overlap by at least this fraction of the shorter one
 
-# Padding added around the matched pair's bounding box before cropping, so
-# the measurement step sees the full barrel cross-section plus some context.
-_PAD_FRAC = 0.25
+_PAD_FRAC = 0.25             # padding added around the matched pair before cropping
 
 
 def _segment_angle_deg(seg: tuple[int, int, int, int]) -> float:
-    """Orientation of a segment in [0, 180), independent of endpoint order."""
     x1, y1, x2, y2 = seg
     return math.degrees(math.atan2(y2 - y1, x2 - x1)) % 180.0
 
@@ -84,11 +43,8 @@ def _segment_length(seg: tuple[int, int, int, int]) -> float:
 
 
 def _project(seg: tuple[int, int, int, int], angle_deg: float) -> tuple[float, float, float]:
-    """Project a segment's endpoints onto a (direction, normal) frame at the
-    given angle. Returns (along_min, along_max, across_mean): the segment's
-    span along the shared direction, and its mean offset along the normal
-    (i.e., its perpendicular position relative to the origin).
-    """
+    """Project segment endpoints into (along-axis, across-axis) frame.
+    Returns (along_min, along_max, across_mean) for overlap and separation checks."""
     theta = math.radians(angle_deg)
     d = (math.cos(theta), math.sin(theta))
     n = (-math.sin(theta), math.cos(theta))
@@ -138,7 +94,6 @@ def _best_parallel_pair(segments: list[tuple[int, int, int, int]], diag: float) 
             seg_b = segments[j]
             angle_b = _segment_angle_deg(seg_b)
 
-            # Compare orientations on a circle of period 180 degrees.
             angle_diff = abs(angle_a - angle_b)
             angle_diff = min(angle_diff, 180.0 - angle_diff)
             if angle_diff > _ANGLE_TOL_DEG:
@@ -164,11 +119,8 @@ def _best_parallel_pair(segments: list[tuple[int, int, int, int]], diag: float) 
             combined_len = (len_a + len_b) / 2.0
             length_term = min(1.0, combined_len / diag / 0.5)
 
-            # Static scene furniture (benches, shelves, boxes, rack grids)
-            # tends to be axis-aligned in frame; a hand-held pipette is
-            # actively angled. Favor candidates whose orientation sits away
-            # from 0 deg/90 deg -- a weak, generalizable prior (it doesn't
-            # assume any particular angle, just "not axis-aligned").
+            # lab furniture tends to be axis-aligned; a hand-held pipette is usually
+            # off-axis — mild bonus for non-horizontal, non-vertical pairs
             to_horizontal = _angle_hint_to_horizontal(mean_angle)
             off_axis_term = min(to_horizontal, 90.0 - to_horizontal) / 45.0
 
@@ -184,8 +136,7 @@ def _best_parallel_pair(segments: list[tuple[int, int, int, int]], diag: float) 
 
 
 def _angle_hint_to_horizontal(angle_deg_0_180: float) -> float:
-    """Convert a [0, 180) line orientation to the acute angle from horizontal,
-    in [0, 90], matching the convention used throughout (see measure.py)."""
+    # convert [0, 180) line orientation to acute angle from horizontal in [0, 90]
     a = angle_deg_0_180 % 180.0
     return a if a <= 90.0 else 180.0 - a
 
@@ -203,11 +154,7 @@ def _pad_bbox(bbox: BBox, frame_shape: tuple[int, int]) -> BBox:
 
 
 def classical_locate(frame_bgr: np.ndarray) -> Localization | None:
-    """Find the most pipette-like long-parallel-edge-pair in a frame.
-
-    Returns None if no plausible "rod" signature is found (e.g., a fully
-    occluded or out-of-frame view, or a very low-texture/blurry frame).
-    """
+    """Returns None if no convincing parallel-edge pair is found."""
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     diag = math.hypot(*gray.shape[:2])
 
@@ -230,14 +177,9 @@ def crop(frame_bgr: np.ndarray, bbox: BBox) -> np.ndarray:
 
 
 def locate_near(frame_bgr: np.ndarray, last_bbox: BBox, search_pad_frac: float = 0.6) -> Localization | None:
-    """Re-localize within a neighborhood of a previously known bbox.
-
-    Used by `video.py` to track the pipette across frames between sparse
-    vision calls: rerunning the full-frame search every frame is wasted work
-    once we roughly know where the object is, and constraining the search
-    window also makes the heuristic itself more reliable (far fewer
-    competing background segments to be confused by).
-    """
+    """Classical locate within a padded window around a known position.
+    Much more reliable than a cold full-frame search — far fewer competing
+    background edges inside a small window."""
     height, width = frame_bgr.shape[:2]
     x, y, w, h = last_bbox
     pad_x = int(round(w * search_pad_frac))
